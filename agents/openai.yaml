@@ -1,0 +1,3 @@
+interface:
+  display_name: "File to AI · Context Preprocessor"
+  short_description: "建立三层资料索引、检索原文章节并按任务预算导出 AI 上下文"
