@@ -52,6 +52,92 @@ class ContextTests(unittest.TestCase):
     def search(self, query):
         return json.loads(self.invoke("context.py", "search", self.output, query, "--json"))
 
+    def read(self, *args):
+        result = json.loads(self.invoke("context.py", "read", self.output, *args, "--json"))
+        self.assertEqual(estimate(result["markdown"]), result["estimated_tokens"])
+        self.assertLessEqual(result["estimated_tokens"], result["budget"])
+        return result
+
+    def test_small_workspace_reads_all_indexed_text_once_and_reports_missing_data(self):
+        body = "# 答疑\n\n周五交稿。\n\n## 例外\n\n延期需事先报备。\n"
+        self.source("通知.md", body)
+        self.source("副本.md", body)
+        self.source("附录.md", "另有一次答辩。")
+        self.source("原始数据.csv", "private,999")
+        self.source("invalid.txt", b"\xff")
+        summary = json.loads(self.invoke("convert.py", self.inputs, "-o", self.output))
+        self.assertNotIn("周五交稿", str(summary))
+        self.assertEqual(summary["reading"]["mode"], "full")
+        result = self.read("周五", "--budget", 400)
+        self.assertEqual(result["mode"], "full")
+        self.assertEqual(result["markdown"].count(body), 1)
+        self.assertIn("另有一次答辩。", result["markdown"])
+        self.assertNotIn("private", result["markdown"])
+        self.assertEqual(result["duplicates"], 1)
+        self.assertEqual(result["without_text"], 2)
+        self.assertEqual(result["data_files"], 1)
+
+    def test_budget_selects_mode_and_hybrid_returns_outline_and_complete_small_file(self):
+        self.source("规程.md", "# 申请\n\n资格复核见附件。\n\n## 不予受理\n\n缺少公章无效。")
+        self.source("历史.md", "# 往年记录\n\n" + "无关资料" * 120)
+        self.workspace()
+        full = self.read("--budget", 1600)
+        boundary = full["full_tokens"]
+        self.assertEqual(self.read("--budget", boundary)["mode"], "full")
+        summary = self.read("--budget", boundary - 1)
+        self.assertEqual(summary["mode"], "hybrid")
+        self.assertEqual(summary["status"], "need_query")
+        self.assertNotIn("缺少公章无效", summary["markdown"])
+        result = self.read("资格复核", "--budget", 500)
+        self.assertEqual(result["mode"], "hybrid")
+        self.assertIn("历史.md", result["markdown"])
+        self.assertIn("往年记录", result["markdown"])
+        self.assertIn("缺少公章无效", result["markdown"])
+        self.assertNotIn("无关资料" * 10, result["markdown"])
+        self.assertEqual(self.read("--budget", 100)["mode"], "index")
+        self.invoke("context.py", "read", self.output, "--mode", "full", "--budget", 200, code=2)
+
+    def test_large_library_includes_complete_local_section_without_sibling(self):
+        self.source("手册.md", "# 使用手册\n\n## 检验\n\n检查合格证。\n\n" + "甲" * 30 +
+                    "\n\n### 例外\n\n异地可申请免检。\n\n## 仓储\n\n" + "无关" * 1100)
+        self.workspace("--chunk-tokens", 20)
+        result = self.read("合格证", "--budget", 400)
+        self.assertEqual(result["mode"], "index")
+        self.assertEqual(result["status"], "selected")
+        self.assertIn("手册.md", result["markdown"])
+        self.assertIn("L3 行", result["markdown"])
+        self.assertIn("检查合格证", result["markdown"])
+        self.assertIn("异地可申请免检", result["markdown"])
+        self.assertNotIn("无关", result["markdown"])
+        missing = self.read("WYY4043", "--budget", 400)
+        self.assertEqual(missing["status"], "no_match")
+        self.assertEqual(missing["markdown"], "")
+
+    def test_oversized_block_is_excerpted_around_the_hit_and_source_checked(self):
+        intro = " ".join(f"item{number:04d}" for number in range(600))
+        source = self.source("大段落.md", f"# 附件\n\n{intro}，备用编号 ZXN9427，对应陶瓷轴承。")
+        self.workspace()
+        result = self.read("ZXN9427", "--budget", 220)
+        self.assertEqual(result["mode"], "index")
+        self.assertEqual(result["excerpts"], 1)
+        self.assertIn("节选", result["markdown"])
+        self.assertIn("ZXN9427，对应陶瓷轴承", result["markdown"])
+        self.assertNotIn("item0000", result["markdown"])
+        self.assertEqual(self.read("ZXN9427", "--budget", 5)["status"], "budget_too_small")
+        source.write_text("changed")
+        for mode in ("full", "index"):
+            result = self.result("context.py", "read", self.output, "ZXN9427", "--mode", mode, code=2)
+            self.assertIn("source changed", result.stderr)
+
+    def test_long_first_match_leaves_room_for_comparing_two_sources(self):
+        self.source("A.md", "# 硬度检测\n\n" + "背景。" * 700 + "硬度检测编号 JH501 得分 82。")
+        self.source("B.md", "硬度检测编号 JH502 得分 91。")
+        self.workspace()
+        result = self.read("JH501 JH502", "--budget", 550)
+        self.assertIn("JH501 得分 82", result["markdown"])
+        self.assertIn("JH502 得分 91", result["markdown"])
+        self.assertEqual(result["groups"], 2)
+
     def test_workspace_levels_utf8_locations_and_optional_summaries(self):
         fence = chr(96) * 3
         original = (
@@ -126,6 +212,21 @@ class ContextTests(unittest.TestCase):
         self.assertIn("source changed", result.stderr)
         self.assertIn(body, second.read_text())
         self.assertIn(body, unrelated.read_text())
+
+    def test_export_reports_stale_source_without_losing_other_evidence(self):
+        self.source("fresh.md", "The required calibration target is 125.")
+        stale = self.source("stale.md", "Historical notes.")
+        self.workspace()
+        stale.write_text("calibration target changed after indexing")
+        archive = self.root / "sources.zip"
+        self.invoke("context.py", "export", self.output, "--task", "calibration",
+                    "--budget", 500, "-o", archive)
+        report = json.loads((self.root / "sources.report.json").read_text())
+        self.assertEqual(report["omission_counts"]["source_changed_or_unreadable"], 1)
+        with ZipFile(archive) as bundle:
+            text = bundle.read("CONTEXT.md").decode()
+            self.assertIn("target is 125", text)
+            self.assertNotIn("changed after indexing", text)
 
     def test_export_budget_complete_units_dedup_and_assets(self):
         tiny_png = b"\x89PNG\r\n\x1a\n" + b"fixture image data"

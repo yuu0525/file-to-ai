@@ -14,6 +14,7 @@ from uuid import uuid4
 from backends import IMAGE_SUFFIXES, ConversionError, convert, dependencies, engine_identity
 from context_index import add_workspace_indexes
 from context_text import TOKEN_METHOD
+from reading import reading_plan
 from routes import DOCUMENTS, ZIP_INPUTS, guard_zip, is_direct, route
 from workbook import WORKBOOK_PACKAGES
 
@@ -305,7 +306,7 @@ def main():
     inventory = dependencies()
     if settings.check:
         inventory["context"] = {"workspace": "stdlib", "search": "stdlib", "export": "stdlib",
-                                "token_method": TOKEN_METHOD, "optional_summary": "extractive"}
+                                "read": "stdlib", "token_method": TOKEN_METHOD, "optional_summary": "extractive"}
         print(json.dumps(inventory, indent=2))
         return 0
     if not settings.inputs or settings.output is None:
@@ -330,7 +331,7 @@ def main():
     add_workspace_indexes(output, manifest, settings, bool(inventory["packages"]["pypdf"]))
     write_json(output / "manifest.json", manifest)
     print(json.dumps({"manifest": str(output / "manifest.json"), "index": str(output / "INDEX.md"), **counts,
-                      "index_counts": manifest["index_counts"]}))
+                      "index_counts": manifest["index_counts"], "reading": reading_plan(manifest["entries"])}))
     if counts["failed"] or manifest["index_counts"]["failed"] or not any(
         counts[status] for status in ("converted", "cached", "direct")
     ):

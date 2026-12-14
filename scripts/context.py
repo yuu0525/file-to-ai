@@ -19,9 +19,10 @@ from context_index import (
 from context_text import (
     DATA_EXTENSIONS, IMAGE, MIB, PROSE_EXTENSIONS, TOKEN_METHOD, blocks, estimate, estimate_file, words,
 )
+from reading import DEFAULT_BUDGET, read_context
+from retrieval import rank_chunks, verified_spans
 
 RASTER = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif"}
-PRIORITY = {"requirement": 4, "formula": 2, "table": 2, "fact": 1}
 DATA_BYTES_MAX = 4 * MIB
 
 
@@ -46,28 +47,8 @@ def catalog(root, manifest):
     return [(entry, load_document(root, entry)) for entry in manifest["entries"] if entry.get("sections_json")]
 
 
-def ranked(documents, query):
-    query_terms = set(words(query))
-    if not query_terms:
-        return []
-    matches = []
-    for entry, document in documents:
-        file_terms = set(words(entry["display_path"]))
-        for chunk in document["chunks"]:
-            leaf = chunk["section"][-1] if chunk["section"] else ""
-            local = query_terms.intersection(chunk["terms"])
-            titled = query_terms.intersection(words(leaf))
-            dated = query_terms.intersection(file_terms)
-            if not (local or titled or dated):
-                continue
-            score = 3 * len(local) + 6 * len(titled) + 2 * len(dated)
-            score += len(query_terms.intersection(words(" ".join(chunk["section"][:-1]))))
-            if len(titled | local | dated) == len(query_terms):
-                score += 4
-            if local or titled:
-                score += sum(PRIORITY.get(kind, 0) for kind in chunk["kinds"])
-            matches.append(Match(entry, chunk, score))
-    return sorted(matches, key=lambda match: (-match.score, match.entry["display_path"], match.chunk["lines"][0]))
+def ranked(documents, query, root=None, *, unavailable=None):
+    return [Match(*row) for row in rank_chunks(documents, query, root, unavailable=unavailable)]
 
 
 def ranked_data(documents, query):
@@ -99,21 +80,14 @@ def render_locator(location):
 
 def read_span(root, entry, chunk):
     path = read_body_path(root, entry)
-    start, end = chunk["bytes"]
-    if not 0 <= start < end <= path.stat().st_size:
-        raise ValueError("invalid source span; rerun Workspace")
-    with path.open("rb") as handle:
-        handle.seek(start)
-        body = handle.read(end - start)
-    if sha256(body).hexdigest() != chunk["span_sha256"]:
-        raise ValueError("source span changed; rerun Workspace")
-    return path, body.decode("utf-8-sig" if start == 0 else "utf-8")
+    (_, body), = verified_spans(root, entry, [chunk])
+    return path, body
 
 
-def search(documents, query, limit):
+def search(documents, query, limit, root=None):
     chunks = [{"type": "section", **locator(match.entry, match.chunk),
                "score": match.score, "keywords": match.chunk["keywords"]}
-              for match in ranked(documents, query)]
+              for match in ranked(documents, query, root)]
     datasets = [{
         "type": "data", "path": entry["display_path"], "label": dataset["label"],
         "index": entry["sections"], "score": score,
@@ -248,8 +222,9 @@ def export(root, manifest, documents, options):
     if reserved > options.budget:
         raise ValueError("budget cannot hold the task and required context notes")
     query = options.query or options.task
-    sections = ranked(documents, query)
-    datasets = ranked_data(documents, query)
+    unavailable = set()
+    sections = ranked(documents, query, root, unavailable=unavailable)
+    datasets = [row for row in ranked_data(documents, query) if row[1]["file_id"] not in unavailable]
     selected, omitted, asset_omissions, data_selected = [], [], [], []
     parts, data_files, image_files = [], {}, {}
     raw_images = {Path(entry["source"]) for entry in manifest["entries"]
@@ -355,7 +330,9 @@ def export(root, manifest, documents, options):
     for entry in manifest["entries"]:
         if entry["file_id"] in matched_ids:
             continue
-        if entry["status"] not in READABLE:
+        if entry["file_id"] in unavailable:
+            reason = "source_changed_or_unreadable"
+        elif entry["status"] not in READABLE:
             reason = entry["status"]
         elif not entry.get("chunks"):
             reason = entry.get("index_mode", "unindexed")
@@ -408,6 +385,14 @@ def positive_int(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    reader = commands.add_parser("read", help="choose full text, a file overview with sources, or focused excerpts")
+    reader.add_argument("workspace", type=Path)
+    reader.add_argument("query", nargs="?", default="", help="question or search terms for larger collections")
+    reader.add_argument("--mode", choices=["auto", "full", "hybrid", "index"], default="auto")
+    reader.add_argument("--budget", type=positive_int, default=DEFAULT_BUDGET,
+                        help=f"estimated Markdown token budget (default {DEFAULT_BUDGET})")
+    reader.add_argument("--limit", type=positive_int, default=5, help="maximum evidence groups for a search")
+    reader.add_argument("--json", action="store_true")
     find = commands.add_parser("search", help="find related sections and datasets")
     find.add_argument("workspace", type=Path)
     find.add_argument("query")
@@ -434,8 +419,16 @@ def main():
             return 0
         root, manifest = workspace(options.workspace)
         documents = catalog(root, manifest)
-        if options.command == "search":
-            results = search(documents, options.query, options.limit)
+        if options.command == "read":
+            result = read_context(root, manifest, documents, options)
+            if options.json:
+                print(json.dumps(result, ensure_ascii=False))
+            else:
+                markdown = result.pop("markdown")
+                print(json.dumps(result, ensure_ascii=False))
+                print(markdown, end="")
+        elif options.command == "search":
+            results = search(documents, options.query, options.limit, root)
             if options.json:
                 print(json.dumps(results, ensure_ascii=False, indent=2))
             else:
